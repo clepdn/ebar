@@ -123,6 +123,14 @@ ShellRoot {
         command: ["niri", "msg", "action", "focus-window", "--id", targetId.toString()]
     }
 
+    property bool idleInhibitActive: false
+
+    IdleInhibitor {
+        id: idleInhibitor
+        enabled: root.idleInhibitActive
+        window: root
+    }
+
     property var activeTrayMenu: null
     property int trayMenuAnchorX: 0
     property var activeSubmenuEntry: null
@@ -430,6 +438,37 @@ ShellRoot {
         }
         height: parent.height
         spacing: px(4)
+
+        Item {
+            id: idleInhibitBtn
+            width: 28
+            height: parent.height
+
+            Rectangle {
+                anchors.centerIn: parent
+                width: 26
+                height: 26
+                radius: 6
+                color: root.idleInhibitActive ? "#3a2a10" : (idleInhibitArea.containsMouse ? "#1a1a1a" : "transparent")
+                border.color: root.idleInhibitActive ? "#c08030" : (idleInhibitArea.containsMouse ? "#555" : "transparent")
+                border.width: 1
+
+                Text {
+                    anchors.centerIn: parent
+                    text: "󰅶"
+                    font.family: "Maple Mono"
+                    font.pixelSize: 16
+                    color: root.idleInhibitActive ? "#c08030" : "#888"
+                }
+            }
+
+            MouseArea {
+                id: idleInhibitArea
+                anchors.fill: parent
+                hoverEnabled: true
+                onClicked: root.idleInhibitActive = !root.idleInhibitActive
+            }
+        }
 
         Item {
             width: audioContent.width + 8
