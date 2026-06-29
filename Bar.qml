@@ -1,25 +1,15 @@
 import QtQuick 2.15
 import Quickshell
 import Quickshell.Io
-import Quickshell.Widgets
 import Quickshell.Wayland
 import Quickshell.Services.SystemTray
 import Quickshell.Services.Pipewire
-import QtQuick.Effects
 
 PanelWindow {
     id: root
 
     property var niriWindowsList: []
     property var niriWorkspacesList: []
-
-    function windowIcon(appId) {
-        if (!appId) return Quickshell.iconPath("application-x-executable")
-        var entry = DesktopEntries.heuristicLookup(appId)
-        if (entry && entry.icon)
-            return Quickshell.iconPath(entry.icon, "application-x-executable")
-        return Quickshell.iconPath(appId, "application-x-executable")
-    }
 
     function px(val) {
         return val / screen.devicePixelRatio
@@ -62,6 +52,47 @@ PanelWindow {
         command: ["niri", "msg", "action", "focus-window", "--id", targetId.toString()]
     }
 
+    Component {
+        id: windowPill
+
+        Item {
+            id: windowItem
+            required property var modelData
+            height: parent.height
+            width: winLabel.implicitWidth + 16
+
+            Rectangle {
+                anchors.centerIn: parent
+                width: winLabel.implicitWidth + 16
+                height: 26
+                radius: 0
+                color: windowItem.modelData.inViewport ? "#555" : (hoverArea.containsMouse ? "#2a2a2a" : "#1a1a1a")
+                border.color: windowItem.modelData.inViewport ? "#888" : (hoverArea.containsMouse ? "#555" : "transparent")
+                border.width: 1
+
+                Text {
+                    id: winLabel
+                    anchors.centerIn: parent
+                    text: windowItem.modelData.app_id ?? ""
+                    color: windowItem.modelData.inViewport ? "white" : "#888"
+                    font.family: "Inter"
+                    font.pixelSize: 13
+                    font.weight: 700
+                }
+            }
+
+            MouseArea {
+                id: hoverArea
+                anchors.fill: parent
+                hoverEnabled: true
+                onClicked: {
+                    focusWindowProcess.targetId = windowItem.modelData.id
+                    focusWindowProcess.running = true
+                }
+            }
+        }
+    }
+
     property bool idleInhibitActive: false
 
     IdleInhibitor {
@@ -96,47 +127,11 @@ PanelWindow {
             verticalCenter: parent.verticalCenter
         }
         height: parent.height
-        spacing: 6
+        spacing: 0
 
         Repeater {
             model: root.monitorWindows
-
-            Item {
-                id: windowItem
-                required property var modelData
-                height: parent.height
-                width: 28
-
-                Rectangle {
-                    anchors.centerIn: parent
-                    width: 26
-                    height: 26
-                    radius: 6
-                    color: windowItem.modelData.inViewport ? "#555" : (hoverArea.containsMouse ? "#2a2a2a" : "transparent")
-                    border.color: windowItem.modelData.inViewport ? "#888" : (hoverArea.containsMouse ? "#555" : "transparent")
-                    border.width: 1
-
-                    IconImage {
-                        anchors.centerIn: parent
-                        implicitSize: 16
-                        source: windowIcon(windowItem.modelData.app_id)
-                        layer.enabled: !windowItem.modelData.inViewport
-                        layer.effect: MultiEffect {
-                            saturation: -1
-                        }
-                    }
-                }
-
-                MouseArea {
-                    id: hoverArea
-                    anchors.fill: parent
-                    hoverEnabled: true
-                    onClicked: {
-                        focusWindowProcess.targetId = windowItem.modelData.id
-                        focusWindowProcess.running = true
-                    }
-                }
-            }
+            delegate: windowPill
         }
     }
 
