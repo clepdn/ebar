@@ -41,43 +41,87 @@ PanelWindow {
         return pillFm.advanceWidth(appId ?? "") + 16
     }
 
-    property int focusedWindowIndex: {
-        var wins = root.monitorWindows
-        for (var i = 0; i < wins.length; i++) {
-            if (wins[i].inViewport) return i
-        }
-        return -1
-    }
+    readonly property int stripHeight: 26
 
-    property real focusedPillX: {
-        if (root.focusedWindowIndex < 0) return 0
-        var x = 0
-        for (var i = 0; i < root.focusedWindowIndex; i++) {
-            x += pillWidth(root.monitorWindows[i].app_id)
-        }
-        return x
-    }
+    // What workspace's pills are currently shown in the "current" slot of the strip stack.
+    // Lags activeWorkspace.id during a slide, so the strip can render the OLD state
+    // while sliding to reveal the NEW workspace (rendered in the above/below slot).
+    property int displayedWorkspaceId: -1
 
-    property real focusedPillWidth: {
-        if (root.focusedWindowIndex < 0) return 0
-        return pillWidth(root.monitorWindows[root.focusedWindowIndex].app_id)
-    }
+    property var displayedWorkspace: niriWorkspacesList.find(
+        function(ws) { return ws.id === displayedWorkspaceId }) || null
 
-    property var monitorWindows: {
-        if (!root.activeWorkspace) return []
-        var wsId = root.activeWorkspace.id
-        var wins = niriWindowsList.filter(function(w) { return w.workspace_id === wsId })
-        wins.sort(function(a, b) {
-            var ap = a.layout && a.layout.pos_in_scrolling_layout
-            var bp = b.layout && b.layout.pos_in_scrolling_layout
-            if (ap && bp) return ap[0] !== bp[0] ? ap[0] - bp[0] : ap[1] - bp[1]
-            var ax = a.layout && a.layout.tile_pos_in_workspace_view ? a.layout.tile_pos_in_workspace_view[0] : 0
-            var bx = b.layout && b.layout.tile_pos_in_workspace_view ? b.layout.tile_pos_in_workspace_view[0] : 0
-            return ax - bx
+    property int aboveAdjWorkspaceId: {
+        if (!displayedWorkspace) return -1
+        var ws = niriWorkspacesList.find(function(w) {
+            return w.output === displayedWorkspace.output && w.idx === displayedWorkspace.idx - 1
         })
-        return wins.map(function(w) {
-            return Object.assign({}, w, {inViewport: w.is_focused, onCurrentWorkspace: true})
+        return ws ? ws.id : -1
+    }
+
+    property int belowAdjWorkspaceId: {
+        if (!displayedWorkspace) return -1
+        var ws = niriWorkspacesList.find(function(w) {
+            return w.output === displayedWorkspace.output && w.idx === displayedWorkspace.idx + 1
         })
+        return ws ? ws.id : -1
+    }
+
+    // Vertical translation of the strip stack during a transition.
+    // Steady state = 0. +stripHeight = above slot in view. -stripHeight = below slot in view.
+    property real transitionOffset: 0
+
+    Component.onCompleted: {
+        if (activeWorkspace) displayedWorkspaceId = activeWorkspace.id
+    }
+
+    // Drive the slide animation from displayedWorkspaceId toward activeWorkspace.id.
+    // If a slide is already in flight, leave it alone; onStopped will re-invoke us to
+    // chain a new slide from the just-reached workspace to whatever the latest active
+    // workspace is. That way rapid switches turn into a sequence of slides instead of
+    // a single slide followed by a snap-cut.
+    function syncWorkspaceAnim() {
+        if (!activeWorkspace) return
+        var newId = activeWorkspace.id
+        if (displayedWorkspaceId === -1) {
+            displayedWorkspaceId = newId
+            return
+        }
+        if (displayedWorkspaceId === newId) return
+        if (slideAnim.running) return
+        var oldWs = niriWorkspacesList.find(function(ws) { return ws.id === displayedWorkspaceId })
+        if (!oldWs || oldWs.output !== activeWorkspace.output) {
+            displayedWorkspaceId = newId
+            return
+        }
+        // niri slides screen DOWN when focusing workspace UP -> stack offset goes +.
+        slideAnim.goingUp = activeWorkspace.idx < oldWs.idx
+        slideAnim.targetWsId = newId
+        slideAnim.start()
+    }
+
+    onActiveWorkspaceChanged: syncWorkspaceAnim()
+
+    NumberAnimation {
+        id: slideAnim
+        target: root
+        property: "transitionOffset"
+        duration: 200
+        easing.type: Easing.OutCubic
+        property bool goingUp: false
+        // The workspace this slide is animating *to*. Tracked explicitly so onStopped
+        // doesn't snap straight to the latest activeWorkspace (which can race ahead
+        // mid-flight during rapid switching).
+        property int targetWsId: -1
+        to: goingUp ? root.stripHeight : -root.stripHeight
+        onStopped: {
+            // Land on this slide's intended target, then re-evaluate: if the active
+            // workspace has moved further while we were animating, syncWorkspaceAnim
+            // kicks off the next slide from here.
+            root.displayedWorkspaceId = targetWsId
+            root.transitionOffset = 0
+            root.syncWorkspaceAnim()
+        }
     }
 
     function windowsForWorkspace(wsId) {
@@ -91,34 +135,22 @@ PanelWindow {
         return wins
     }
 
-    // windows in workspaces above the current one, ordered farthest -> closest
-    property var aboveWindows: {
-        if (!root.activeWorkspace) return []
-        var output = root.screen.name
-        var activeIdx = root.activeWorkspace.idx
-        var aboveWs = niriWorkspacesList
-            .filter(function(ws) { return ws.output === output && ws.idx < activeIdx })
+    // workspaces above a given workspace, farthest -> closest
+    function workspacesAbove(wsId) {
+        var ws = niriWorkspacesList.find(function(w) { return w.id === wsId })
+        if (!ws) return []
+        return niriWorkspacesList
+            .filter(function(w) { return w.output === ws.output && w.idx < ws.idx })
             .sort(function(a, b) { return a.idx - b.idx })
-        var result = []
-        aboveWs.forEach(function(ws) {
-            result = result.concat(windowsForWorkspace(ws.id))
-        })
-        return result
     }
 
-    // windows in workspaces below the current one, ordered closest -> farthest
-    property var belowWindows: {
-        if (!root.activeWorkspace) return []
-        var output = root.screen.name
-        var activeIdx = root.activeWorkspace.idx
-        var belowWs = niriWorkspacesList
-            .filter(function(ws) { return ws.output === output && ws.idx > activeIdx })
+    // workspaces below a given workspace, closest -> farthest
+    function workspacesBelow(wsId) {
+        var ws = niriWorkspacesList.find(function(w) { return w.id === wsId })
+        if (!ws) return []
+        return niriWorkspacesList
+            .filter(function(w) { return w.output === ws.output && w.idx > ws.idx })
             .sort(function(a, b) { return a.idx - b.idx })
-        var result = []
-        belowWs.forEach(function(ws) {
-            result = result.concat(windowsForWorkspace(ws.id))
-        })
-        return result
     }
 
     Process {
@@ -135,6 +167,228 @@ PanelWindow {
     Process {
         id: focusWorkspaceDown
         command: ["niri", "msg", "action", "focus-workspace-down"]
+    }
+
+    // A full duplicate of the bar's left section, rendered for a given workspace.
+    // Includes: bg + focus highlight + current-workspace pills + ↑ + above pills + ↓ + below pills.
+    // Three instances live in the clipped viewport (above / current / below) and slide vertically
+    // on workspace change.
+    Component {
+        id: leftSectionComp
+
+        Item {
+            id: section
+            property int displayWsId: -1
+            property var displayWs: niriWorkspacesList.find(function(ws) { return ws.id === displayWsId }) || null
+            property bool isCurrent: displayWsId === (root.activeWorkspace ? root.activeWorkspace.id : -1)
+
+            // Briefly suppresses the highlight's slide Behavior whenever this section's
+            // workspace changes (e.g., the Loader rebinds after a slide ends). Without this,
+            // the highlight would animate from the OLD workspace's focused position to the
+            // NEW one's across now-different pills, producing the "second" animation.
+            property bool _allowHighlightAnim: true
+            onDisplayWsIdChanged: {
+                _allowHighlightAnim = false
+                Qt.callLater(function() { section._allowHighlightAnim = true })
+            }
+
+            // pills for the workspace this section represents
+            property var currentPills: {
+                if (displayWsId < 0) return []
+                return windowsForWorkspace(displayWsId).map(function(w) {
+                    return Object.assign({}, w, {inViewport: w.is_focused, onCurrentWorkspace: section.isCurrent})
+                })
+            }
+
+            // flat list of windows from all workspaces above this section's workspace
+            property var aboveWinsList: {
+                if (!displayWs) return []
+                var result = []
+                workspacesAbove(displayWsId).forEach(function(ws) {
+                    result = result.concat(windowsForWorkspace(ws.id))
+                })
+                return result
+            }
+
+            // flat list of windows from all workspaces below this section's workspace
+            property var belowWinsList: {
+                if (!displayWs) return []
+                var result = []
+                workspacesBelow(displayWsId).forEach(function(ws) {
+                    result = result.concat(windowsForWorkspace(ws.id))
+                })
+                return result
+            }
+
+            // focus highlight is meaningful only for the workspace that actually has the
+            // globally-focused window (niri marks exactly one window is_focused)
+            property int focusedIdx: {
+                for (var i = 0; i < currentPills.length; i++) {
+                    if (currentPills[i].inViewport) return i
+                }
+                return -1
+            }
+
+            property real focusedX: {
+                if (focusedIdx < 0) return 0
+                var x = 0
+                for (var i = 0; i < focusedIdx; i++) {
+                    x += pillWidth(currentPills[i].app_id)
+                }
+                return x
+            }
+
+            property real focusedW: {
+                if (focusedIdx < 0) return 0
+                return pillWidth(currentPills[focusedIdx].app_id)
+            }
+
+            height: root.stripHeight
+            width: sectionRow.width
+
+            // bg strip behind everything
+            Rectangle {
+                anchors.fill: parent
+                color: "#1a1a1a"
+            }
+
+            // focus highlight. Slides between pills within a workspace, but snaps during
+            // workspace transitions (controlled by _allowHighlightAnim and slideAnim.running).
+            Rectangle {
+                visible: section.focusedIdx >= 0
+                x: section.focusedX
+                width: section.focusedW
+                height: root.stripHeight
+                color: "#555"
+                border.color: "#888"
+                border.width: 1
+                Behavior on x {
+                    enabled: section._allowHighlightAnim && !slideAnim.running
+                    NumberAnimation { duration: 180; easing.type: Easing.OutCubic }
+                }
+                Behavior on width {
+                    enabled: section._allowHighlightAnim && !slideAnim.running
+                    NumberAnimation { duration: 180; easing.type: Easing.OutCubic }
+                }
+            }
+
+            Row {
+                id: sectionRow
+                spacing: 0
+                height: root.stripHeight
+
+                Repeater {
+                    model: section.currentPills
+                    delegate: windowPill
+                }
+
+                // ↑ arrow with 1px bar-bg dividers
+                Item {
+                    visible: section.aboveWinsList.length > 0
+                    width: visible ? 28 : 0
+                    height: parent.height
+
+                    Rectangle {
+                        anchors.left: parent.left
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 1
+                        height: 26
+                        color: root.color
+                    }
+                    Rectangle {
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 1
+                        height: 26
+                        color: root.color
+                    }
+
+                    Rectangle {
+                        anchors.centerIn: parent
+                        width: 26
+                        height: 26
+                        radius: 0
+                        color: upArea.containsMouse ? "#2a2a2a" : "transparent"
+                        border.color: "transparent"
+                        border.width: 1
+
+                        Text {
+                            anchors.centerIn: parent
+                            text: "↑"
+                            color: "#888"
+                            font.family: "Inter"
+                            font.pixelSize: 14
+                            font.weight: 700
+                        }
+                    }
+
+                    MouseArea {
+                        id: upArea
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        onClicked: focusWorkspaceUp.running = true
+                    }
+                }
+
+                Repeater {
+                    model: section.aboveWinsList
+                    delegate: windowPill
+                }
+
+                // ↓ arrow with 1px bar-bg dividers
+                Item {
+                    visible: section.belowWinsList.length > 0
+                    width: visible ? 28 : 0
+                    height: parent.height
+
+                    Rectangle {
+                        anchors.left: parent.left
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 1
+                        height: 26
+                        color: root.color
+                    }
+                    Rectangle {
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 1
+                        height: 26
+                        color: root.color
+                    }
+
+                    Rectangle {
+                        anchors.centerIn: parent
+                        width: 26
+                        height: 26
+                        radius: 0
+                        color: downArea.containsMouse ? "#2a2a2a" : "transparent"
+                        border.color: "transparent"
+                        border.width: 1
+
+                        Text {
+                            anchors.centerIn: parent
+                            text: "↓"
+                            color: "#888"
+                            font.family: "Inter"
+                            font.pixelSize: 14
+                            font.weight: 700
+                        }
+                    }
+
+                    MouseArea {
+                        id: downArea
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        onClicked: focusWorkspaceDown.running = true
+                    }
+                }
+
+                Repeater {
+                    model: section.belowWinsList
+                    delegate: windowPill
+                }
+            }
+        }
     }
 
     Component {
@@ -206,156 +460,64 @@ PanelWindow {
         bar: root
     }
 
-    // Single background strip behind the whole left Row. Pills sit transparently on top.
-    Rectangle {
-        id: leftStripBg
-        x: leftRow.x
-        width: leftRow.width
-        height: 26
+    // Clipped viewport showing one strip's worth of vertical space. Inside, a stack of
+    // three full leftSectionComp instances (above / current / below) is translated up/down
+    // on workspace change to reveal the adjacent section.
+    Item {
+        id: leftViewport
+        clip: true
         anchors.verticalCenter: parent.verticalCenter
-        color: "#1a1a1a"
-    }
-
-    // Sliding highlight that tracks the focused pill. Renders ON TOP of the strip bg
-    // (declared after it). The focused pill's own bg/border are transparent so this shows.
-    Rectangle {
-        id: focusHighlight
-        visible: root.focusedWindowIndex >= 0
-        anchors.verticalCenter: parent.verticalCenter
-        x: leftRow.x + root.focusedPillX
-        width: root.focusedPillWidth
-        height: 26
-        radius: 0
-        color: "#555"
-        border.color: "#888"
-        border.width: 1
-
-        Behavior on x { NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
-        Behavior on width { NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
-    }
-
-    // Left: window list — flat strip with arrows acting as visual separators
-    Row {
-        id: leftRow
-        anchors {
-            left: parent.left
-            leftMargin: px(10)
-            verticalCenter: parent.verticalCenter
-        }
-        height: parent.height
-        spacing: 0
-
-        Repeater {
-            model: root.monitorWindows
-            delegate: windowPill
-        }
+        anchors.left: parent.left
+        anchors.leftMargin: px(10)
+        height: root.stripHeight
+        width: Math.max(
+            aboveSectionLoader.item ? aboveSectionLoader.item.width : 0,
+            currentSectionLoader.item ? currentSectionLoader.item.width : 0,
+            belowSectionLoader.item ? belowSectionLoader.item.width : 0
+        )
 
         Item {
-            visible: root.aboveWindows.length > 0
-            width: visible ? 28 : 0
+            id: sectionStack
+            anchors.left: parent.left
+            y: root.transitionOffset
             height: parent.height
+            width: parent.width
 
-            // 1px bar-bg divider on the left side of the arrow, punches a gap into the strip
-            Rectangle {
-                anchors.left: parent.left
-                anchors.verticalCenter: parent.verticalCenter
-                width: 1
-                height: 26
-                color: root.color
-            }
-            // 1px bar-bg divider on the right side
-            Rectangle {
-                anchors.right: parent.right
-                anchors.verticalCenter: parent.verticalCenter
-                width: 1
-                height: 26
-                color: root.color
-            }
-
-            Rectangle {
-                anchors.centerIn: parent
-                width: 26
-                height: 26
-                radius: 0
-                color: upArea.containsMouse ? "#2a2a2a" : "transparent"
-                border.color: "transparent"
-                border.width: 1
-
-                Text {
-                    anchors.centerIn: parent
-                    text: "↑"
-                    color: "#888"
-                    font.family: "Inter"
-                    font.pixelSize: 14
-                    font.weight: 700
+            Loader {
+                id: aboveSectionLoader
+                sourceComponent: leftSectionComp
+                y: -root.stripHeight
+                Binding {
+                    target: aboveSectionLoader.item
+                    property: "displayWsId"
+                    value: root.aboveAdjWorkspaceId
+                    when: aboveSectionLoader.item !== null
                 }
             }
 
-            MouseArea {
-                id: upArea
-                anchors.fill: parent
-                hoverEnabled: true
-                onClicked: focusWorkspaceUp.running = true
-            }
-        }
-
-        Repeater {
-            model: root.aboveWindows
-            delegate: windowPill
-        }
-
-        Item {
-            visible: root.belowWindows.length > 0
-            width: visible ? 28 : 0
-            height: parent.height
-
-            // 1px bar-bg divider on the left side of the arrow
-            Rectangle {
-                anchors.left: parent.left
-                anchors.verticalCenter: parent.verticalCenter
-                width: 1
-                height: 26
-                color: root.color
-            }
-            // 1px bar-bg divider on the right side
-            Rectangle {
-                anchors.right: parent.right
-                anchors.verticalCenter: parent.verticalCenter
-                width: 1
-                height: 26
-                color: root.color
-            }
-
-            Rectangle {
-                anchors.centerIn: parent
-                width: 26
-                height: 26
-                radius: 0
-                color: downArea.containsMouse ? "#2a2a2a" : "transparent"
-                border.color: "transparent"
-                border.width: 1
-
-                Text {
-                    anchors.centerIn: parent
-                    text: "↓"
-                    color: "#888"
-                    font.family: "Inter"
-                    font.pixelSize: 14
-                    font.weight: 700
+            Loader {
+                id: currentSectionLoader
+                sourceComponent: leftSectionComp
+                y: 0
+                Binding {
+                    target: currentSectionLoader.item
+                    property: "displayWsId"
+                    value: root.displayedWorkspaceId
+                    when: currentSectionLoader.item !== null
                 }
             }
 
-            MouseArea {
-                id: downArea
-                anchors.fill: parent
-                hoverEnabled: true
-                onClicked: focusWorkspaceDown.running = true
+            Loader {
+                id: belowSectionLoader
+                sourceComponent: leftSectionComp
+                y: root.stripHeight
+                Binding {
+                    target: belowSectionLoader.item
+                    property: "displayWsId"
+                    value: root.belowAdjWorkspaceId
+                    when: belowSectionLoader.item !== null
+                }
             }
-        }
-
-        Repeater {
-            model: root.belowWindows
-            delegate: windowPill
         }
     }
 
