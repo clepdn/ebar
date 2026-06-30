@@ -29,6 +29,40 @@ PanelWindow {
     property var activeWorkspace: niriWorkspacesList.find(
         function(ws) { return ws.output === root.screen.name && ws.is_active }) || null
 
+    // shared font metrics for measuring pill widths so the highlight knows where to slide
+    FontMetrics {
+        id: pillFm
+        font.family: "Inter"
+        font.pixelSize: 13
+        font.weight: Font.Bold
+    }
+
+    function pillWidth(appId) {
+        return pillFm.advanceWidth(appId ?? "") + 16
+    }
+
+    property int focusedWindowIndex: {
+        var wins = root.monitorWindows
+        for (var i = 0; i < wins.length; i++) {
+            if (wins[i].inViewport) return i
+        }
+        return -1
+    }
+
+    property real focusedPillX: {
+        if (root.focusedWindowIndex < 0) return 0
+        var x = 0
+        for (var i = 0; i < root.focusedWindowIndex; i++) {
+            x += pillWidth(root.monitorWindows[i].app_id)
+        }
+        return x
+    }
+
+    property real focusedPillWidth: {
+        if (root.focusedWindowIndex < 0) return 0
+        return pillWidth(root.monitorWindows[root.focusedWindowIndex].app_id)
+    }
+
     property var monitorWindows: {
         if (!root.activeWorkspace) return []
         var wsId = root.activeWorkspace.id
@@ -42,14 +76,65 @@ PanelWindow {
             return ax - bx
         })
         return wins.map(function(w) {
-            return Object.assign({}, w, {inViewport: w.is_focused})
+            return Object.assign({}, w, {inViewport: w.is_focused, onCurrentWorkspace: true})
         })
+    }
+
+    function windowsForWorkspace(wsId) {
+        var wins = niriWindowsList.filter(function(w) { return w.workspace_id === wsId })
+        wins.sort(function(a, b) {
+            var ap = a.layout && a.layout.pos_in_scrolling_layout
+            var bp = b.layout && b.layout.pos_in_scrolling_layout
+            if (ap && bp) return ap[0] !== bp[0] ? ap[0] - bp[0] : ap[1] - bp[1]
+            return 0
+        })
+        return wins
+    }
+
+    // windows in workspaces above the current one, ordered farthest -> closest
+    property var aboveWindows: {
+        if (!root.activeWorkspace) return []
+        var output = root.screen.name
+        var activeIdx = root.activeWorkspace.idx
+        var aboveWs = niriWorkspacesList
+            .filter(function(ws) { return ws.output === output && ws.idx < activeIdx })
+            .sort(function(a, b) { return a.idx - b.idx })
+        var result = []
+        aboveWs.forEach(function(ws) {
+            result = result.concat(windowsForWorkspace(ws.id))
+        })
+        return result
+    }
+
+    // windows in workspaces below the current one, ordered closest -> farthest
+    property var belowWindows: {
+        if (!root.activeWorkspace) return []
+        var output = root.screen.name
+        var activeIdx = root.activeWorkspace.idx
+        var belowWs = niriWorkspacesList
+            .filter(function(ws) { return ws.output === output && ws.idx > activeIdx })
+            .sort(function(a, b) { return a.idx - b.idx })
+        var result = []
+        belowWs.forEach(function(ws) {
+            result = result.concat(windowsForWorkspace(ws.id))
+        })
+        return result
     }
 
     Process {
         id: focusWindowProcess
         property int targetId: 0
         command: ["niri", "msg", "action", "focus-window", "--id", targetId.toString()]
+    }
+
+    Process {
+        id: focusWorkspaceUp
+        command: ["niri", "msg", "action", "focus-workspace-up"]
+    }
+
+    Process {
+        id: focusWorkspaceDown
+        command: ["niri", "msg", "action", "focus-workspace-down"]
     }
 
     Component {
@@ -66,15 +151,17 @@ PanelWindow {
                 width: winLabel.implicitWidth + 16
                 height: 26
                 radius: 0
-                color: windowItem.modelData.inViewport ? "#555" : (hoverArea.containsMouse ? "#2a2a2a" : "#1a1a1a")
-                border.color: windowItem.modelData.inViewport ? "#888" : (hoverArea.containsMouse ? "#555" : "transparent")
+                color: (!windowItem.modelData.inViewport && hoverArea.containsMouse) ? "#2a2a2a" : "transparent"
+                border.color: "transparent"
                 border.width: 1
 
                 Text {
                     id: winLabel
                     anchors.centerIn: parent
                     text: windowItem.modelData.app_id ?? ""
-                    color: windowItem.modelData.inViewport ? "white" : "#888"
+                    color: windowItem.modelData.inViewport
+                        ? "white"
+                        : (windowItem.modelData.onCurrentWorkspace ? "#b0b0b0" : "#888")
                     font.family: "Inter"
                     font.pixelSize: 13
                     font.weight: 700
@@ -119,8 +206,37 @@ PanelWindow {
         bar: root
     }
 
-    // Left: window list
+    // Single background strip behind the whole left Row. Pills sit transparently on top.
+    Rectangle {
+        id: leftStripBg
+        x: leftRow.x
+        width: leftRow.width
+        height: 26
+        anchors.verticalCenter: parent.verticalCenter
+        color: "#1a1a1a"
+    }
+
+    // Sliding highlight that tracks the focused pill. Renders ON TOP of the strip bg
+    // (declared after it). The focused pill's own bg/border are transparent so this shows.
+    Rectangle {
+        id: focusHighlight
+        visible: root.focusedWindowIndex >= 0
+        anchors.verticalCenter: parent.verticalCenter
+        x: leftRow.x + root.focusedPillX
+        width: root.focusedPillWidth
+        height: 26
+        radius: 0
+        color: "#555"
+        border.color: "#888"
+        border.width: 1
+
+        Behavior on x { NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
+        Behavior on width { NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
+    }
+
+    // Left: window list — flat strip with arrows acting as visual separators
     Row {
+        id: leftRow
         anchors {
             left: parent.left
             leftMargin: px(10)
@@ -131,6 +247,114 @@ PanelWindow {
 
         Repeater {
             model: root.monitorWindows
+            delegate: windowPill
+        }
+
+        Item {
+            visible: root.aboveWindows.length > 0
+            width: visible ? 28 : 0
+            height: parent.height
+
+            // 1px bar-bg divider on the left side of the arrow, punches a gap into the strip
+            Rectangle {
+                anchors.left: parent.left
+                anchors.verticalCenter: parent.verticalCenter
+                width: 1
+                height: 26
+                color: root.color
+            }
+            // 1px bar-bg divider on the right side
+            Rectangle {
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                width: 1
+                height: 26
+                color: root.color
+            }
+
+            Rectangle {
+                anchors.centerIn: parent
+                width: 26
+                height: 26
+                radius: 0
+                color: upArea.containsMouse ? "#2a2a2a" : "transparent"
+                border.color: "transparent"
+                border.width: 1
+
+                Text {
+                    anchors.centerIn: parent
+                    text: "↑"
+                    color: "#888"
+                    font.family: "Inter"
+                    font.pixelSize: 14
+                    font.weight: 700
+                }
+            }
+
+            MouseArea {
+                id: upArea
+                anchors.fill: parent
+                hoverEnabled: true
+                onClicked: focusWorkspaceUp.running = true
+            }
+        }
+
+        Repeater {
+            model: root.aboveWindows
+            delegate: windowPill
+        }
+
+        Item {
+            visible: root.belowWindows.length > 0
+            width: visible ? 28 : 0
+            height: parent.height
+
+            // 1px bar-bg divider on the left side of the arrow
+            Rectangle {
+                anchors.left: parent.left
+                anchors.verticalCenter: parent.verticalCenter
+                width: 1
+                height: 26
+                color: root.color
+            }
+            // 1px bar-bg divider on the right side
+            Rectangle {
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                width: 1
+                height: 26
+                color: root.color
+            }
+
+            Rectangle {
+                anchors.centerIn: parent
+                width: 26
+                height: 26
+                radius: 0
+                color: downArea.containsMouse ? "#2a2a2a" : "transparent"
+                border.color: "transparent"
+                border.width: 1
+
+                Text {
+                    anchors.centerIn: parent
+                    text: "↓"
+                    color: "#888"
+                    font.family: "Inter"
+                    font.pixelSize: 14
+                    font.weight: 700
+                }
+            }
+
+            MouseArea {
+                id: downArea
+                anchors.fill: parent
+                hoverEnabled: true
+                onClicked: focusWorkspaceDown.running = true
+            }
+        }
+
+        Repeater {
+            model: root.belowWindows
             delegate: windowPill
         }
     }
